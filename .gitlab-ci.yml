@@ -1,0 +1,110 @@
+stages:
+  - lint
+  - test
+  - train
+  - deploy
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+cache:
+  key: "$CI_COMMIT_REF_SLUG"
+  paths:
+    - .cache/pip
+    - .venv/
+
+lint:
+  stage: lint
+  image: python:3.12-bookworm
+  tags:
+    - docker
+  before_script:
+    - pip install -r requirements.txt
+  script:
+    - ruff check .
+    - ruff format --check .
+
+test:
+  stage: test
+  image: python:3.12-bookworm
+  tags:
+    - docker
+  before_script:
+    - pip install -r requirements.txt
+  script:
+    - pytest tests/
+
+train:
+  stage: train
+  image: python:3.12-bookworm
+  tags:
+    - docker
+  before_script:
+    - pip install -r requirements.txt
+    - pip install awscli
+  script:
+    - python src/service/train_and_save_model.py
+    - aws s3 cp model.pkl s3://$BUCKET_NAME/model/model.pkl
+  artifacts:
+    paths:
+      - model.pkl
+    expire_in: 1 hour
+  variables:
+    AWS_ACCESS_KEY_ID: $S3_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $S3_SECRET_ACCESS_KEY
+    AWS_DEFAULT_REGION: ru-central1
+    AWS_ENDPOINT_URL: $S3_ENDPOINT_URL
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+deploy:
+  stage: deploy
+  image: python:3.12-bookworm
+  tags:
+    - docker
+  before_script:
+    - pip install awscli
+    - 'command -v ssh-agent || (apt-get update -y && apt-get install -y openssh-client)'
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | base64 -d | ssh-add -
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - ssh-keyscan $REMOTE_SERVER_IP >> ~/.ssh/known_hosts
+    - chmod 644 ~/.ssh/known_hosts
+  script:
+    # Создаём директорию приложения на ВМ
+    - ssh $REMOTE_LOGIN@$REMOTE_SERVER_IP "mkdir -p /home/ubuntu/app"
+    # Копируем код сервиса
+    - scp -r src/ $REMOTE_LOGIN@$REMOTE_SERVER_IP:/home/ubuntu/app/src/
+    - scp requirements.txt $REMOTE_LOGIN@$REMOTE_SERVER_IP:/home/ubuntu/app/requirements.txt
+    - scp .env.example $REMOTE_LOGIN@$REMOTE_SERVER_IP:/home/ubuntu/app/.env
+    # Скачиваем модель из S3 на ВМ
+    - |
+      ssh $REMOTE_LOGIN@$REMOTE_SERVER_IP << 'ENDSSH'
+        cd /home/ubuntu/app
+        aws s3 cp s3://$BUCKET_NAME/model/model.pkl src/service/model.pkl \
+          --endpoint-url $S3_ENDPOINT_URL \
+          --region ru-central1
+      ENDSSH
+    # Копируем systemd unit
+    - scp deploy/uber.service $REMOTE_LOGIN@$REMOTE_SERVER_IP:/tmp/uber.service
+    # Устанавливаем и запускаем сервис
+    - |
+      ssh $REMOTE_LOGIN@$REMOTE_SERVER_IP << 'ENDSSH'
+        sudo mv /tmp/uber.service /etc/systemd/system/uber.service
+        sudo sed -i 's|__REMOTE_LOGIN__|'"$REMOTE_LOGIN"'|g' /etc/systemd/system/uber.service
+        sudo systemctl daemon-reload
+        sudo systemctl enable uber.service
+        sudo systemctl restart uber.service
+      ENDSSH
+    # Проверяем статус
+    - ssh $REMOTE_LOGIN@$REMOTE_SERVER_IP "systemctl status uber.service || true"
+    - ssh $REMOTE_LOGIN@$REMOTE_SERVER_IP "journalctl -u uber.service --no-pager -n 50 || true"
+  variables:
+    AWS_ACCESS_KEY_ID: $S3_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $S3_SECRET_ACCESS_KEY
+    AWS_DEFAULT_REGION: ru-central1
+    AWS_ENDPOINT_URL: $S3_ENDPOINT_URL
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual

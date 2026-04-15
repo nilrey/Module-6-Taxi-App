@@ -1,0 +1,18 @@
+[Unit]
+Description=Uber Price Predictor FastAPI Service
+After=network.target
+
+[Service]
+Type=simple
+User=__REMOTE_LOGIN__
+WorkingDirectory=/home/ubuntu/app
+Environment="PATH=/home/ubuntu/app/.venv/bin"
+ExecStart=/home/ubuntu/app/.venv/bin/uvicorn src.service.main:app --host 0.0.0.0 --port 32000
+Restart=always
+RestartSec=5
+
+# Загрузка переменных окружения из .env файла
+EnvironmentFile=/home/ubuntu/app/.env
+
+[Install]
+WantedBy=multi-user.target
